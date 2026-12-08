@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -66,9 +67,9 @@ INJECTED_CONTENT_PREFIXES = (
     "<skill_context>",
     "# AGENTS.md instructions",
 )
-ROLLOUT_FILE_GLOB = "rollout-*.jsonl"
+ROLLOUT_FILE_GLOB = "rollout-*.jsonl*"
 ROLLOUT_NAME_PATTERN = re.compile(
-    r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?P<thread>[0-9a-fA-F-]{36})(?:_[0-9a-fA-F-]{36})?\.jsonl$"
+    r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?P<thread>[0-9a-fA-F-]{36})(?:_[0-9a-fA-F-]{36})?\.jsonl(?:\.zst)?$"
 )
 DEFAULT_BACKUP_ROOT = Path(__file__).resolve().parents[1] / "backups"
 
@@ -385,12 +386,19 @@ def fetch_threads_by_ids(conn: sqlite3.Connection, thread_ids: Iterable[str]) ->
 
 
 def iter_rollout_records(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            try:
-                yield json.loads(raw_line)
-            except json.JSONDecodeError as exc:
-                raise CodexHistoryError(f"Invalid JSON in {path}:{line_no}: {exc}") from exc
+    if path.name.endswith(".zst"):
+        result = subprocess.run(["zstd", "-q", "-dc", str(path)], capture_output=True)
+        if result.returncode:
+            raise CodexHistoryError(f"Could not decompress {path}: {result.stderr.decode(errors='replace').strip()}")
+        lines = result.stdout.splitlines()
+    else:
+        with path.open("rb") as handle:
+            lines = handle.readlines()
+    for line_no, raw_line in enumerate(lines, start=1):
+        try:
+            yield json.loads(raw_line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CodexHistoryError(f"Invalid JSON in {path}:{line_no}: {exc}") from exc
 
 
 def message_text_from_content(content: Any) -> str | None:
@@ -510,8 +518,11 @@ def rollout_index(codex_home: str) -> dict[str, list[Path]]:
 
 def thread_rollout_paths(codex_home: Path, thread: ThreadRecord) -> list[Path]:
     paths = list(rollout_index(str(codex_home)).get(thread.id, []))
-    if thread.rollout_path.exists() and thread.rollout_path.resolve() not in {path.resolve() for path in paths}:
-        paths.append(thread.rollout_path)
+    recorded_path = thread.rollout_path
+    if not recorded_path.exists() and Path(str(recorded_path) + ".zst").exists():
+        recorded_path = Path(str(recorded_path) + ".zst")
+    if recorded_path.exists() and recorded_path.resolve() not in {path.resolve() for path in paths}:
+        paths.append(recorded_path)
         paths.sort(key=lambda path: path.name)
     return paths
 
@@ -1454,13 +1465,15 @@ def provider_migration_paths(
     """Find and validate every rollout belonging to selected provider threads."""
     paths: dict[str, Path] = {}
     for thread in threads:
-        if not thread.rollout_path.is_file():
+        current_path = thread.rollout_path
+        if not current_path.is_file() and Path(str(current_path) + ".zst").is_file():
+            current_path = Path(str(current_path) + ".zst")
+        if not current_path.is_file():
             raise CodexHistoryError(f"Missing current rollout for thread {thread.id}: {thread.rollout_path}")
         for path in thread_rollout_paths(codex_home, thread):
             try:
-                with path.open("r", encoding="utf-8") as handle:
-                    record = json.loads(next(line for line in handle if line.strip()))
-            except (OSError, StopIteration, json.JSONDecodeError) as exc:
+                record = next(iter_rollout_records(path))
+            except (OSError, StopIteration, CodexHistoryError) as exc:
                 raise CodexHistoryError(f"Cannot read session metadata from {path}: {exc}") from exc
             payload = record.get("payload") if isinstance(record, dict) else None
             if not isinstance(record, dict) or record.get("type") != "session_meta" or not isinstance(payload, dict):
@@ -1536,12 +1549,8 @@ def acquire_file_lock(handle: Any, *, blocking: bool) -> Any:
 def validate_rollout_jsonl(paths: list[Path]) -> None:
     """Reject corrupt history before changing the first rollout."""
     for path in paths:
-        with path.open("rb") as source:
-            for line_no, raw_line in enumerate(source, start=1):
-                try:
-                    json.loads(raw_line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise CodexHistoryError(f"Invalid JSON in {path}:{line_no}: {exc}") from exc
+        for _ in iter_rollout_records(path):
+            pass
 
 
 def rewrite_session_provider(path: Path, provider: str) -> int:
@@ -1565,6 +1574,35 @@ def rewrite_session_provider(path: Path, provider: str) -> int:
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def rewrite_compressed_session_provider(path: Path, provider: str) -> int:
+    records = list(iter_rollout_records(path))
+    if not records or records[0].get("type") != "session_meta" or not isinstance(records[0].get("payload"), dict):
+        raise CodexHistoryError(f"Missing session metadata in {path}")
+    payload = records[0]["payload"]
+    if payload.get("model_provider") == provider:
+        return 0
+    payload["model_provider"] = provider
+    jsonl_path: Path | None = None
+    compressed_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", delete=False, dir=path.parent) as output:
+            jsonl_path = Path(output.name)
+            for record in records:
+                output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+        compressed_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        result = subprocess.run(["zstd", "-q", "-f", str(jsonl_path), "-o", str(compressed_path)], capture_output=True)
+        if result.returncode:
+            raise CodexHistoryError(f"Could not compress {path}: {result.stderr.decode(errors='replace').strip()}")
+        shutil.copymode(path, compressed_path)
+        compressed_path.replace(path)
+        return 1
+    finally:
+        if jsonl_path is not None:
+            jsonl_path.unlink(missing_ok=True)
+        if compressed_path is not None:
+            compressed_path.unlink(missing_ok=True)
 
 
 def command_migrate_provider(args: argparse.Namespace) -> int:
@@ -1600,12 +1638,20 @@ def command_migrate_provider(args: argparse.Namespace) -> int:
         changed_records = 0
         try:
             for index, path in enumerate(rollout_paths, start=1):
-                changed_records += rewrite_session_provider(path, args.to_provider)
+                if path.name.endswith(".zst"):
+                    changed_records += rewrite_compressed_session_provider(path, args.to_provider)
+                else:
+                    changed_records += rewrite_session_provider(path, args.to_provider)
                 if index % 100 == 0 or index == len(rollout_paths):
                     print(f"  updated {index}/{len(rollout_paths)} rollout files", flush=True)
 
             with connect_db(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                for thread in threads:
+                    current_path = thread.rollout_path
+                    compressed_path = Path(str(current_path) + ".zst")
+                    if not current_path.is_file() and compressed_path.is_file():
+                        conn.execute("UPDATE threads SET rollout_path = ? WHERE id = ?", (str(compressed_path), thread.id))
                 before = conn.total_changes
                 conn.executemany(
                     "UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider = ?",

@@ -5,6 +5,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import shutil
 from contextlib import closing
 from pathlib import Path
 
@@ -105,6 +106,30 @@ def run_migration(home: Path, backups: Path, flag: str) -> subprocess.CompletedP
 
 
 class ProviderMigrationTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("zstd"), "zstd CLI is required")
+    def test_compressed_rollout_dry_run_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, backups, paths = create_fixture(Path(tmp))
+            source_path = paths["second"]
+            compressed_path = Path(str(source_path) + ".zst")
+            subprocess.run(["zstd", "-q", str(source_path), "-o", str(compressed_path)], check=True)
+            source_path.unlink()
+            with closing(sqlite3.connect(home / "state_5.sqlite")) as conn:
+                conn.execute("UPDATE threads SET rollout_path = ? WHERE id = ?", (str(source_path), SOURCE_B))
+                conn.commit()
+
+            dry_run = run_migration(home, backups, "--dry-run")
+            self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+            self.assertIn("3 rollout files", dry_run.stdout)
+
+            applied = run_migration(home, backups, "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            decoded = subprocess.run(["zstd", "-q", "-dc", str(compressed_path)], check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(decoded.stdout.splitlines()[0])["payload"]["model_provider"], "openai")
+            with closing(sqlite3.connect(home / "state_5.sqlite")) as conn:
+                row = conn.execute("SELECT model_provider,rollout_path FROM threads WHERE id = ?", (SOURCE_B,)).fetchone()
+            self.assertEqual(row, ("openai", str(compressed_path)))
+
     def test_dry_run_reports_only_source_provider_and_all_rollouts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, backups, _ = create_fixture(Path(tmp))

@@ -19,6 +19,8 @@ The bundled CLI is the source of truth for reading and mutating that state:
 
 The CLI supports additive metadata columns and current `response_item` messages. Reading, exporting, handing off, and `migrate-provider` cover threads spanning multiple rollout files. Other write commands still target the latest rollout file; check for older segments before using them on a compacted thread.
 
+Compressed `.jsonl.zst` rollouts are supported by history reading and provider migration when the `zstd` command-line tool is installed and available on `PATH`.
+
 ## Default workflow
 
 1. For discovery, start with `search`.
